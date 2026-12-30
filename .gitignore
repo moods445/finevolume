@@ -51,3 +51,8 @@ Icon
 
 # Gradle wrapper jar must NOT be ignored
 !gradle/wrapper/gradle-wrapper.jar
+
+# Local build caches used on the Linux CI box (GRADLE_USER_HOME / HOME redirection)
+.gradle-home/
+.home/
+ui.xml

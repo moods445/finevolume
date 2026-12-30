@@ -8,6 +8,7 @@ plugins {
 android {
     namespace = "dev.finevolume.app"
     compileSdk = 35
+    buildToolsVersion = "34.0.0"
 
     defaultConfig {
         applicationId = "dev.finevolume.app"
@@ -54,13 +55,11 @@ dependencies {
     implementation(libs.compose.material3)
     implementation(libs.compose.activity)
     implementation(libs.compose.icons.extended)
-    implementation(libs.navigation.compose)
     debugImplementation(libs.compose.ui.tooling)
 
     // Hilt
     implementation(libs.hilt.android)
     kapt(libs.hilt.compiler)
-    implementation(libs.hilt.navigation.compose)
 
     // DataStore (Preferences)
     implementation("androidx.datastore:datastore-preferences:1.1.1")
@@ -83,29 +82,3 @@ dependencies {
     testImplementation(libs.truth)
     androidTestImplementation(libs.mockk.android)
 }
-
-tasks.register("copyArtifactsToDesktop") {
-    doLast {
-        val userHome = System.getProperty("user.home")
-        val desktop = file("$userHome/Desktop")
-        if (desktop.exists()) {
-            fileTree(layout.buildDirectory.dir("outputs/apk")).matching {
-                include("**/*.apk")
-            }.forEach { apkFile ->
-                val targetName = if (apkFile.name.contains("release")) "FineVolume-release.apk" else "FineVolume-debug.apk"
-                apkFile.copyTo(File(desktop, targetName), overwrite = true)
-            }
-            fileTree(layout.buildDirectory.dir("outputs/bundle")).matching {
-                include("**/*.aab")
-            }.forEach { aabFile ->
-                val targetName = if (aabFile.name.contains("release")) "FineVolume-release.aab" else "FineVolume-debug.aab"
-                aabFile.copyTo(File(desktop, targetName), overwrite = true)
-            }
-        }
-    }
-}
-
-tasks.matching { it.name.startsWith("assemble") || it.name.startsWith("bundle") }.configureEach {
-    finalizedBy("copyArtifactsToDesktop")
-}
-

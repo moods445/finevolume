@@ -42,10 +42,19 @@ class AppMetadataCache @Inject constructor(
     private fun drawableToImageBitmap(drawable: Drawable): ImageBitmap? {
         return try {
             if (drawable is BitmapDrawable && drawable.bitmap != null) {
-                drawable.bitmap.asImageBitmap()
+                val bmp = drawable.bitmap
+                val scaled = if (maxOf(bmp.width, bmp.height) > 144) {
+                    val s = 144f / maxOf(bmp.width, bmp.height)
+                    Bitmap.createScaledBitmap(bmp, (bmp.width * s).toInt().coerceAtLeast(1), (bmp.height * s).toInt().coerceAtLeast(1), true)
+                } else bmp
+                scaled.asImageBitmap()
             } else {
-                val width = drawable.intrinsicWidth.takeIf { it > 0 } ?: 96
-                val height = drawable.intrinsicHeight.takeIf { it > 0 } ?: 96
+                // Cap at 144px: displayed at 24dp, full-size adaptive icons waste memory/bandwidth.
+                val rawW = drawable.intrinsicWidth.takeIf { it > 0 } ?: 96
+                val rawH = drawable.intrinsicHeight.takeIf { it > 0 } ?: 96
+                val scale = minOf(1f, 144f / maxOf(rawW, rawH))
+                val width = (rawW * scale).toInt().coerceAtLeast(1)
+                val height = (rawH * scale).toInt().coerceAtLeast(1)
                 val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                 val canvas = Canvas(bitmap)
                 drawable.setBounds(0, 0, canvas.width, canvas.height)

@@ -39,6 +39,7 @@ class AppVolumeManager @Inject constructor(
 
     private val appVolumeCache = ConcurrentHashMap<String, Float>()
     private var isObserving = false
+    private var refreshJob: kotlinx.coroutines.Job? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
@@ -67,7 +68,8 @@ class AppVolumeManager @Inject constructor(
     }
 
     fun refreshActiveSessions() {
-        scope.launch(Dispatchers.IO) {
+        refreshJob?.cancel() // conflation: playback callbacks can fire in bursts
+        refreshJob = scope.launch(Dispatchers.IO) {
             val service = shizukuPlayerBackend.currentUserService
             val packages = if (service != null) {
                 try {

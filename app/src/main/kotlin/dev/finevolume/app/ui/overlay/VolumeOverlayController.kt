@@ -88,7 +88,8 @@ class VolumeOverlayController @Inject constructor(
     private val _isExpanded = MutableStateFlow(false)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private var hideJob: Job? = null
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val hideRunnable = Runnable { hide() }
     private var dismissExpandedHandler: (() -> Unit)? = null
     // When true, dismissExpandedInternal() will fire onSettingsClick after removing the window
     private var pendingSettingsOpen = false
@@ -127,8 +128,7 @@ class VolumeOverlayController @Inject constructor(
     }
 
     fun detachContext() {
-        hideJob?.cancel()
-        hideJob = null
+        mainHandler.removeCallbacks(hideRunnable)
         dismissExpandedHandler = null
         appVolumeManager.stopObserving()
         detachCollapsedView()
@@ -163,23 +163,16 @@ class VolumeOverlayController @Inject constructor(
     }
 
     private fun resetHideTimer() {
-        hideJob?.cancel()
-        val timeout = if (_isExpanded.value) 12000L else 3500L
-        hideJob = scope.launch {
-            delay(timeout)
-            hide()
-        }
+        mainHandler.removeCallbacks(hideRunnable)
+        mainHandler.postDelayed(hideRunnable, if (_isExpanded.value) 12000L else 3500L)
     }
 
-    private suspend fun hide() {
-        withContext(Dispatchers.Main) {
-            if (_isExpanded.value) {
-                // Trigger the Compose animation-based close; it will call dismissExpandedInternal()
-                dismissExpandedHandler?.invoke()
-            } else {
-                detachCollapsedView()
-                _isVisible.value = false
-            }
+    private fun hide() {
+        if (_isExpanded.value) {
+            dismissExpandedHandler?.invoke()
+        } else {
+            detachCollapsedView()
+            _isVisible.value = false
         }
     }
 
@@ -207,18 +200,22 @@ class VolumeOverlayController @Inject constructor(
         }
     }
 
+    private fun ensureResumed() {
+        if (lifecycleRegistry.currentState < Lifecycle.State.STARTED) {
+            lifecycleRegistry.currentState = Lifecycle.State.STARTED
+        }
+        if (lifecycleRegistry.currentState < Lifecycle.State.RESUMED) {
+            lifecycleRegistry.currentState = Lifecycle.State.RESUMED
+        }
+    }
+
     private fun attachCollapsedView() {
         if (collapsedView != null || expandedView != null || serviceContext == null) return
         if (!settingsRepository.cachedSettings.isEnabled) return
 
         try {
             // Ensure lifecycle is at least STARTED before creating ComposeView
-            if (lifecycleRegistry.currentState < Lifecycle.State.STARTED) {
-                lifecycleRegistry.currentState = Lifecycle.State.STARTED
-            }
-            if (lifecycleRegistry.currentState < Lifecycle.State.RESUMED) {
-                lifecycleRegistry.currentState = Lifecycle.State.RESUMED
-            }
+            ensureResumed()
 
             collapsedView = ComposeView(serviceContext!!).apply {
                 setViewTreeLifecycleOwner(this@VolumeOverlayController)
@@ -299,12 +296,7 @@ class VolumeOverlayController @Inject constructor(
         if (!settingsRepository.cachedSettings.isEnabled) return
 
         try {
-            if (lifecycleRegistry.currentState < Lifecycle.State.STARTED) {
-                lifecycleRegistry.currentState = Lifecycle.State.STARTED
-            }
-            if (lifecycleRegistry.currentState < Lifecycle.State.RESUMED) {
-                lifecycleRegistry.currentState = Lifecycle.State.RESUMED
-            }
+            ensureResumed()
 
             appVolumeManager.startObserving()
 
@@ -413,83 +405,56 @@ object LiveCaptionHelper {
     }
 
     fun toggle(context: Context, onStateChanged: (Boolean) -> Unit) {
-        val currentState = isEnabled(context)
-        val targetState = !currentState
-        val targetVal = if (targetState) 1 else 0
-        var toggled = false
-
-        // 1. Try direct Settings.Secure write (works if WRITE_SECURE_SETTINGS is granted)
-        try {
-            Settings.Secure.putInt(context.contentResolver, "odi_captions_enabled", targetVal)
-            Settings.Secure.putInt(context.contentResolver, "accessibility_captioning_enabled", targetVal)
-            toggled = true
-        } catch (_: Throwable) {}
-
-        // 2. Try Shizuku shell process via reflection if available and granted
-        if (!toggled) {
-            try {
-                if (rikka.shizuku.Shizuku.pingBinder() &&
-                    rikka.shizuku.Shizuku.checkSelfPermission() == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                    val newProcMethod = rikka.shizuku.Shizuku::class.java.getDeclaredMethod(
-                        "newProcess",
-                        Array<String>::class.java,
-                        Array<String>::class.java,
-                        String::class.java
+        // Settings writes and process waits can block; keep them off the UI thread.
+        kotlin.concurrent.thread(name = "fv-caption") {
+            val targetState = !isEnabled(context)
+            val targetVal = if (targetState) 1 else 0
+            var toggled = try {
+                Settings.Secure.putInt(context.contentResolver, "odi_captions_enabled", targetVal)
+                Settings.Secure.putInt(context.contentResolver, "accessibility_captioning_enabled", targetVal)
+                true
+            } catch (_: Throwable) { false }
+            if (!toggled) {
+                try {
+                    if (rikka.shizuku.Shizuku.pingBinder() &&
+                        rikka.shizuku.Shizuku.checkSelfPermission() == android.content.pm.PackageManager.PERMISSION_GRANTED
+                    ) {
+                        val m = rikka.shizuku.Shizuku::class.java.getDeclaredMethod(
+                            "newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java
+                        ).apply { isAccessible = true }
+                        for (key in listOf("odi_captions_enabled", "accessibility_captioning_enabled")) {
+                            (m.invoke(null, arrayOf("settings", "put", "secure", key, targetVal.toString()), null, null) as? Process)?.waitFor()
+                        }
+                        toggled = true
+                    }
+                } catch (_: Throwable) {}
+            }
+            if (!toggled) {
+                try {
+                    val proc = Runtime.getRuntime().exec(arrayOf("su", "-c", "settings put secure odi_captions_enabled $targetVal; settings put secure accessibility_captioning_enabled $targetVal"))
+                    if (proc.waitFor() == 0) toggled = true
+                } catch (_: Throwable) {}
+            }
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                if (toggled) {
+                    onStateChanged(targetState)
+                    Toast.makeText(context, if (targetState) "Live Caption On" else "Live Caption Off", Toast.LENGTH_SHORT).show()
+                } else {
+                    val intents = listOf(
+                        Intent("com.android.settings.action.LIVE_CAPTION"),
+                        Intent(Settings.ACTION_CAPTIONING_SETTINGS),
+                        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
                     )
-                    newProcMethod.isAccessible = true
-                    val p = newProcMethod.invoke(
-                        null,
-                        arrayOf("settings", "put", "secure", "odi_captions_enabled", targetVal.toString()),
-                        null,
-                        null
-                    ) as? java.lang.Process
-                    p?.waitFor()
-
-                    val p2 = newProcMethod.invoke(
-                        null,
-                        arrayOf("settings", "put", "secure", "accessibility_captioning_enabled", targetVal.toString()),
-                        null,
-                        null
-                    ) as? java.lang.Process
-                    p2?.waitFor()
-                    toggled = true
+                    for (intent in intents) {
+                        try {
+                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            context.startActivity(intent)
+                            Toast.makeText(context, "Opening Live Caption Settings", Toast.LENGTH_SHORT).show()
+                            return@post
+                        } catch (_: Throwable) {}
+                    }
                 }
-            } catch (_: Throwable) {}
-        }
-
-        // 3. Try Root su if not toggled
-        if (!toggled) {
-            try {
-                val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "settings put secure odi_captions_enabled $targetVal; settings put secure accessibility_captioning_enabled $targetVal"))
-                if (p.waitFor() == 0) {
-                    toggled = true
-                }
-            } catch (_: Throwable) {}
-        }
-
-        if (toggled) {
-            onStateChanged(targetState)
-            Toast.makeText(
-                context,
-                if (targetState) "Live Caption On" else "Live Caption Off",
-                Toast.LENGTH_SHORT
-            ).show()
-            return
-        }
-
-        // 4. Intent fallback: Launch system Live Caption / caption settings directly
-        val intents = listOf(
-            Intent("com.android.settings.action.LIVE_CAPTION"),
-            Intent(Settings.ACTION_CAPTIONING_SETTINGS),
-            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-        )
-        for (intent in intents) {
-            try {
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(intent)
-                Toast.makeText(context, "Opening Live Caption Settings", Toast.LENGTH_SHORT).show()
-                return
-            } catch (_: Throwable) {}
+            }
         }
     }
 }
@@ -546,25 +511,7 @@ fun CollapsedVolumeOverlay(
     // Collect the volume reactively so recomposition happens on every update
     val volume by volumeFlow.collectAsState()
     val context = androidx.compose.ui.platform.LocalContext.current
-    var isCaptionActive by remember { mutableStateOf(LiveCaptionHelper.isEnabled(context)) }
-
-    DisposableEffect(context) {
-        val observer = object : android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
-            override fun onChange(selfChange: Boolean) {
-                isCaptionActive = LiveCaptionHelper.isEnabled(context)
-            }
-        }
-        try {
-            val uri = Settings.Secure.getUriFor("odi_captions_enabled")
-                ?: Settings.Secure.getUriFor("accessibility_captioning_enabled")
-            if (uri != null) {
-                context.contentResolver.registerContentObserver(uri, false, observer)
-            }
-        } catch (_: Throwable) {}
-        onDispose {
-            try { context.contentResolver.unregisterContentObserver(observer) } catch (_: Throwable) {}
-        }
-    }
+    var isCaptionActive by rememberCaptionActive()
 
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     var currentRingerMode by remember { mutableStateOf(audioManager.ringerMode) }
@@ -714,81 +661,16 @@ fun ExpandedVolumeDialog(
     // Collect media volume reactively
     val mediaVolume by volumeFlow.collectAsState()
 
-    var isCaptionActive by remember { mutableStateOf(LiveCaptionHelper.isEnabled(context)) }
+    var isCaptionActive by rememberCaptionActive()
 
-    DisposableEffect(context) {
-        val observer = object : android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
-            override fun onChange(selfChange: Boolean) {
-                isCaptionActive = LiveCaptionHelper.isEnabled(context)
-            }
-        }
-        try {
-            val uri = Settings.Secure.getUriFor("odi_captions_enabled")
-                ?: Settings.Secure.getUriFor("accessibility_captioning_enabled")
-            if (uri != null) {
-                context.contentResolver.registerContentObserver(uri, false, observer)
-            }
-        } catch (_: Throwable) {}
-        onDispose {
-            try { context.contentResolver.unregisterContentObserver(observer) } catch (_: Throwable) {}
-        }
-    }
-
-    val ringMax = remember {
-        try {
-            audioManager.getStreamMaxVolume(AudioManager.STREAM_RING).toFloat().coerceAtLeast(1f)
-        } catch (_: Throwable) { 1f }
-    }
-    var ringVol by remember {
-        mutableStateOf(
-            try {
-                audioManager.getStreamVolume(AudioManager.STREAM_RING) / ringMax
-            } catch (_: Throwable) { 0.5f }
-        )
-    }
-
-    val notifMax = remember {
-        try {
-            audioManager.getStreamMaxVolume(AudioManager.STREAM_NOTIFICATION).toFloat().coerceAtLeast(1f)
-        } catch (_: Throwable) { 1f }
-    }
-    var notifVol by remember {
-        mutableStateOf(
-            try {
-                audioManager.getStreamVolume(AudioManager.STREAM_NOTIFICATION) / notifMax
-            } catch (_: Throwable) { 0.5f }
-        )
-    }
-
-    val callMax = remember {
-        try {
-            audioManager.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL).toFloat().coerceAtLeast(1f)
-        } catch (_: Throwable) { 1f }
-    }
-    var callVol by remember {
-        mutableStateOf(
-            try {
-                audioManager.getStreamVolume(AudioManager.STREAM_VOICE_CALL) / callMax
-            } catch (_: Throwable) { 0.5f }
-        )
-    }
-
-    val alarmMax = remember {
-        try {
-            audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM).toFloat().coerceAtLeast(1f)
-        } catch (_: Throwable) { 1f }
-    }
-    var alarmVol by remember {
-        mutableStateOf(
-            try {
-                audioManager.getStreamVolume(AudioManager.STREAM_ALARM) / alarmMax
-            } catch (_: Throwable) { 0.5f }
-        )
-    }
-
-    val isRingMuted = try {
-        audioManager.ringerMode != AudioManager.RINGER_MODE_NORMAL || ringVol == 0f
-    } catch (_: Throwable) { false }
+                    val (callMax, callVolState) = rememberStreamVolume(audioManager, AudioManager.STREAM_VOICE_CALL)
+                    val (ringMax, ringVolState) = rememberStreamVolume(audioManager, AudioManager.STREAM_RING)
+                    val (notifMax, notifVolState) = rememberStreamVolume(audioManager, AudioManager.STREAM_NOTIFICATION)
+                    val (alarmMax, alarmVolState) = rememberStreamVolume(audioManager, AudioManager.STREAM_ALARM)
+                    var ringVol by ringVolState
+                    val isRingMuted = try {
+                        audioManager.ringerMode != AudioManager.RINGER_MODE_NORMAL || ringVol == 0f
+                    } catch (_: Throwable) { false }
 
     val colors = rememberPixelColors()
 
@@ -912,91 +794,15 @@ fun ExpandedVolumeDialog(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Call
-                    PixelHorizontalSlider(
-                        value = callVol,
-                        onValueChange = { v ->
-                            callVol = v
-                            val index = (v * callMax).toInt().coerceIn(0, callMax.toInt())
-                            try {
-                                audioManager.setStreamVolume(AudioManager.STREAM_VOICE_CALL, index, 0)
-                            } catch (_: Throwable) {}
-                        },
-                        onInteraction = onInteraction,
-                        colors = colors,
-                        title = "Call",
-                        resolution = resolution,
-                        hapticLevel = hapticLevel,
-                        hapticFeedbackManager = hapticFeedbackManager,
-                        trailingIcon = Icons.Rounded.Call,
-                        onTrailingIconClick = {
-                            val target = if (callVol > 0f) 0 else (callMax * 0.5f).toInt()
-                            try {
-                                audioManager.setStreamVolume(AudioManager.STREAM_VOICE_CALL, target, 0)
-                            } catch (_: Throwable) {}
-                            callVol = target / callMax
-                        }
-                    )
+                    StreamVolumeSlider(audioManager, AudioManager.STREAM_VOICE_CALL, "Call", colors, callMax, callVolState, resolution, hapticLevel, hapticFeedbackManager, onInteraction, trailingIcon = { Icons.Rounded.Call })
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Ring
-                    PixelHorizontalSlider(
-                        value = ringVol,
-                        onValueChange = { v ->
-                            ringVol = v
-                            val index = (v * ringMax).toInt().coerceIn(0, ringMax.toInt())
-                            try {
-                                audioManager.setStreamVolume(AudioManager.STREAM_RING, index, 0)
-                            } catch (_: Throwable) {}
-                        },
-                        onInteraction = onInteraction,
-                        colors = colors,
-                        title = "Ring",
-                        resolution = resolution,
-                        hapticLevel = hapticLevel,
-                        hapticFeedbackManager = hapticFeedbackManager,
-                        trailingIcon = if (ringVol == 0f || isRingMuted) Icons.Rounded.NotificationsOff else Icons.Rounded.Notifications,
-                        onTrailingIconClick = {
-                            val target = if (ringVol > 0f) 0 else (ringMax * 0.5f).toInt()
-                            try {
-                                audioManager.setStreamVolume(AudioManager.STREAM_RING, target, 0)
-                            } catch (_: Throwable) {}
-                            ringVol = target / ringMax
-                        }
-                    )
+                    StreamVolumeSlider(audioManager, AudioManager.STREAM_RING, "Ring", colors, ringMax, ringVolState, resolution, hapticLevel, hapticFeedbackManager, onInteraction, trailingIcon = { v -> if (v == 0f || isRingMuted) Icons.Rounded.NotificationsOff else Icons.Rounded.Notifications })
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Notification
-                    PixelHorizontalSlider(
-                        value = if (isRingMuted) 0f else notifVol,
-                        onValueChange = { v ->
-                            if (!isRingMuted) {
-                                notifVol = v
-                                val index = (v * notifMax).toInt().coerceIn(0, notifMax.toInt())
-                                try {
-                                    audioManager.setStreamVolume(AudioManager.STREAM_NOTIFICATION, index, 0)
-                                } catch (_: Throwable) {}
-                            }
-                        },
-                        onInteraction = onInteraction,
-                        colors = colors,
-                        title = "Notification",
-                        resolution = resolution,
-                        hapticLevel = hapticLevel,
-                        hapticFeedbackManager = hapticFeedbackManager,
-                        trailingIcon = if (notifVol == 0f || isRingMuted) Icons.Rounded.NotificationsOff else Icons.Rounded.Notifications,
-                        onTrailingIconClick = {
-                            if (!isRingMuted) {
-                                val target = if (notifVol > 0f) 0 else (notifMax * 0.5f).toInt()
-                                try {
-                                    audioManager.setStreamVolume(AudioManager.STREAM_NOTIFICATION, target, 0)
-                                } catch (_: Throwable) {}
-                                notifVol = target / notifMax
-                            }
-                        }
-                    )
+                    StreamVolumeSlider(audioManager, AudioManager.STREAM_NOTIFICATION, "Notification", colors, notifMax, notifVolState, resolution, hapticLevel, hapticFeedbackManager, onInteraction, trailingIcon = { v -> if (v == 0f || isRingMuted) Icons.Rounded.NotificationsOff else Icons.Rounded.Notifications }, muted = isRingMuted)
 
                     if (isRingMuted) {
                         Spacer(modifier = Modifier.height(6.dp))
@@ -1018,31 +824,7 @@ fun ExpandedVolumeDialog(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Alarm
-                    PixelHorizontalSlider(
-                        value = alarmVol,
-                        onValueChange = { v ->
-                            alarmVol = v
-                            val index = (v * alarmMax).toInt().coerceIn(0, alarmMax.toInt())
-                            try {
-                                audioManager.setStreamVolume(AudioManager.STREAM_ALARM, index, 0)
-                            } catch (_: Throwable) {}
-                        },
-                        onInteraction = onInteraction,
-                        colors = colors,
-                        title = "Alarm",
-                        resolution = resolution,
-                        hapticLevel = hapticLevel,
-                        hapticFeedbackManager = hapticFeedbackManager,
-                        trailingIcon = Icons.Rounded.Alarm,
-                        onTrailingIconClick = {
-                            val target = if (alarmVol > 0f) 0 else (alarmMax * 0.5f).toInt()
-                            try {
-                                audioManager.setStreamVolume(AudioManager.STREAM_ALARM, target, 0)
-                            } catch (_: Throwable) {}
-                            alarmVol = target / alarmMax
-                        }
-                    )
+                    StreamVolumeSlider(audioManager, AudioManager.STREAM_ALARM, "Alarm", colors, alarmMax, alarmVolState, resolution, hapticLevel, hapticFeedbackManager, onInteraction, trailingIcon = { Icons.Rounded.Alarm })
 
                     Spacer(modifier = Modifier.height(20.dp))
 
@@ -1242,6 +1024,78 @@ fun ExpandedVolumeDialog(
     }
 }
 
+@Composable
+private fun rememberCaptionActive(): MutableState<Boolean> {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val state = remember { mutableStateOf(LiveCaptionHelper.isEnabled(context)) }
+    DisposableEffect(context) {
+        val observer = object : android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) { state.value = LiveCaptionHelper.isEnabled(context) }
+        }
+        try {
+            val uri = Settings.Secure.getUriFor("odi_captions_enabled") ?: Settings.Secure.getUriFor("accessibility_captioning_enabled")
+            uri?.let { context.contentResolver.registerContentObserver(it, false, observer) }
+        } catch (_: Throwable) {}
+        onDispose { try { context.contentResolver.unregisterContentObserver(observer) } catch (_: Throwable) {} }
+    }
+    return state
+}
+
+@Composable
+private fun rememberStreamVolume(am: AudioManager, stream: Int): Pair<Float, MutableState<Float>> {
+    val max = remember(stream) { runCatching { am.getStreamMaxVolume(stream).toFloat().coerceAtLeast(1f) }.getOrDefault(1f) }
+    val vol = remember(stream) { mutableStateOf(runCatching { am.getStreamVolume(stream) / max }.getOrDefault(0.5f)) }
+    return max to vol
+}
+
+@Composable
+private fun StreamVolumeSlider(
+    am: AudioManager, stream: Int, title: String, colors: PixelColors,
+    max: Float, vol: MutableState<Float>,
+    resolution: Int, hapticLevel: Int, haptics: HapticFeedbackManager?,
+    onInteraction: () -> Unit,
+    trailingIcon: (Float) -> ImageVector,
+    muted: Boolean = false,
+) {
+    var value by vol
+    PixelHorizontalSlider(
+        value = if (muted) 0f else value,
+        onValueChange = { v ->
+            if (!muted) {
+                value = v
+                runCatching { am.setStreamVolume(stream, (v * max).toInt().coerceIn(0, max.toInt()), 0) }
+            }
+        },
+        onInteraction = onInteraction,
+        colors = colors,
+        title = title,
+        resolution = resolution,
+        hapticLevel = hapticLevel,
+        hapticFeedbackManager = haptics,
+        trailingIcon = trailingIcon(value),
+        onTrailingIconClick = {
+            if (!muted) {
+                val target = if (value > 0f) 0 else (max * 0.5f).toInt()
+                runCatching { am.setStreamVolume(stream, target, 0) }
+                value = target / max
+            }
+        }
+    )
+}
+
+private fun fractionToStep(fraction: Float, res: Int): Int =
+    (fraction.coerceIn(0f, 1f) * res).roundToInt().coerceIn(0, res)
+
+private class HapticThrottle(private val manager: HapticFeedbackManager?) {
+    private var lastMs = 0L
+    fun maybe(level: Int) {
+        if (level <= 0) return
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastMs >= 35L) { lastMs = now; manager?.vibrate(level) }
+    }
+}
+
+
 // ─── Horizontal Slider ───────────────────────────────────────────────────────
 
 /**
@@ -1268,7 +1122,7 @@ fun PixelHorizontalSlider(
     var isDragging by remember { mutableStateOf(false) }
     var trackWidthPx by remember { mutableStateOf(0f) }
     var lastReportedStep by remember { mutableStateOf(-1) }
-    var lastHapticTime by remember { mutableStateOf(0L) }
+    val haptics = remember(hapticFeedbackManager) { HapticThrottle(hapticFeedbackManager) }
     val density = LocalDensity.current
     val res = resolution.coerceAtLeast(1)
 
@@ -1283,15 +1137,6 @@ fun PixelHorizontalSlider(
 
     val percent = (animatedValue * 100f).roundToInt().coerceIn(0, 100)
 
-    val triggerHaptic: () -> Unit = {
-        if (hapticLevel > 0) {
-            val now = android.os.SystemClock.uptimeMillis()
-            if (now - lastHapticTime >= 35L) {
-                lastHapticTime = now
-                hapticFeedbackManager?.vibrate(hapticLevel)
-            }
-        }
-    }
 
     val trackHeight = 56.dp
     val dividerThickness = 5.5.dp
@@ -1316,12 +1161,11 @@ fun PixelHorizontalSlider(
                 ) { change, _ ->
                     change.consume()
                     if (trackWidthPx > 0f) {
-                        val raw = (change.position.x / trackWidthPx).coerceIn(0f, 1f)
-                        val step = (raw * res.toFloat()).roundToInt().coerceIn(0, res)
+                        val step = fractionToStep(change.position.x / trackWidthPx, res)
                         if (step != lastReportedStep) {
                             lastReportedStep = step
                             onValueChange(step.toFloat() / res)
-                            triggerHaptic()
+                            haptics.maybe(hapticLevel)
                         }
                         onInteraction()
                     }
@@ -1330,11 +1174,10 @@ fun PixelHorizontalSlider(
             .pointerInput(res, hapticLevel) {
                 detectTapGestures { offset ->
                     if (trackWidthPx > 0f) {
-                        val raw = (offset.x / trackWidthPx).coerceIn(0f, 1f)
-                        val step = (raw * res.toFloat()).roundToInt().coerceIn(0, res)
+                        val step = fractionToStep(offset.x / trackWidthPx, res)
                         lastReportedStep = step
                         onValueChange(step.toFloat() / res)
-                        triggerHaptic()
+                        haptics.maybe(hapticLevel)
                         onInteraction()
                     }
                 }
@@ -1489,7 +1332,7 @@ fun PixelVerticalSlider(
     var isDragging by remember { mutableStateOf(false) }
     var trackHeightPx by remember { mutableStateOf(0f) }
     var lastReportedStep by remember { mutableStateOf(-1) }
-    var lastHapticTime by remember { mutableStateOf(0L) }
+    val haptics = remember(hapticFeedbackManager) { HapticThrottle(hapticFeedbackManager) }
     val density = LocalDensity.current
     val res = resolution.coerceAtLeast(1)
 
@@ -1524,18 +1367,11 @@ fun PixelVerticalSlider(
                 ) { change, _ ->
                     change.consume()
                     if (trackHeightPx > 0f) {
-                        val raw = 1f - (change.position.y / trackHeightPx).coerceIn(0f, 1f)
-                        val step = (raw * res.toFloat()).roundToInt().coerceIn(0, res)
+                        val step = fractionToStep(1f - change.position.y / trackHeightPx, res)
                         if (step != lastReportedStep) {
                             lastReportedStep = step
                             onVolumeChange(step.toFloat() / res)
-                            if (hapticLevel > 0) {
-                                val now = android.os.SystemClock.uptimeMillis()
-                                if (now - lastHapticTime >= 35L) {
-                                    lastHapticTime = now
-                                    hapticFeedbackManager?.vibrate(hapticLevel)
-                                }
-                            }
+                            haptics.maybe(hapticLevel)
                         }
                         onInteraction()
                     }
@@ -1544,17 +1380,10 @@ fun PixelVerticalSlider(
             .pointerInput(res, hapticLevel) {
                 detectTapGestures { offset ->
                     if (trackHeightPx > 0f) {
-                        val raw = 1f - (offset.y / trackHeightPx).coerceIn(0f, 1f)
-                        val step = (raw * res.toFloat()).roundToInt().coerceIn(0, res)
+                        val step = fractionToStep(1f - offset.y / trackHeightPx, res)
                         lastReportedStep = step
                         onVolumeChange(step.toFloat() / res)
-                        if (hapticLevel > 0) {
-                            val now = android.os.SystemClock.uptimeMillis()
-                            if (now - lastHapticTime >= 35L) {
-                                lastHapticTime = now
-                                hapticFeedbackManager?.vibrate(hapticLevel)
-                            }
-                        }
+                        haptics.maybe(hapticLevel)
                         onInteraction()
                     }
                 }

@@ -1,231 +1,138 @@
 package dev.finevolume.app.shizuku
 
 import android.content.Context
-import android.media.AudioPlaybackConfiguration
 import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
 import android.util.Log
+import androidx.annotation.Keep
+import java.lang.reflect.Field
+import java.lang.reflect.Method
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.system.exitProcess
 
-import androidx.annotation.Keep
-
-/**
- * Runs inside the Shizuku (uid 2000 / shell or uid 0 / root) process.
- * Has full access to System APIs, including hidden IPlayer controls.
- */
+/** Runs inside the Shizuku (shell/root) process; drives IPlayer.setVolume via cached reflection. */
 @Keep
 class FineVolumeUserService : IFineVolumeService.Stub() {
 
     private var audioManager: AudioManager? = null
     private var packageManager: android.content.pm.PackageManager? = null
-    private var getPlayerProxyMethod: java.lang.reflect.Method? = null
-    private var setVolumeMethod: java.lang.reflect.Method? = null
-    private var isActiveMethod: java.lang.reflect.Method? = null
-    private var getPlayerStateMethod: java.lang.reflect.Method? = null
-    private var getClientUidMethod: java.lang.reflect.Method? = null
-    private var clientUidField: java.lang.reflect.Field? = null
+    private var getPlayerProxyMethod: Method? = null
+    private var setVolumeMethod: Method? = null
+    private var isActiveMethod: Method? = null
+    private var getPlayerStateMethod: Method? = null
+    private var getClientUidMethod: Method? = null
+    private var clientUidField: Field? = null
 
-    private val appGainMap = java.util.concurrent.ConcurrentHashMap<String, Float>()
-    private val uidPackageCache = java.util.concurrent.ConcurrentHashMap<Int, String>()
+    private val appGainMap = ConcurrentHashMap<String, Float>()
+    private val uidPackageCache = ConcurrentHashMap<Int, String>()
 
     init {
         try {
-            if (android.os.Looper.myLooper() == null) {
-                android.os.Looper.prepare()
-            }
-            val activityThreadClass = Class.forName("android.app.ActivityThread")
-            val systemMainMethod = activityThreadClass.getDeclaredMethod("systemMain")
-            val activityThread = systemMainMethod.invoke(null)
-            val getSystemContextMethod = activityThreadClass.getDeclaredMethod("getSystemContext")
-            val systemContext = getSystemContextMethod.invoke(activityThread) as Context
+            if (android.os.Looper.myLooper() == null) android.os.Looper.prepare()
+            val at = Class.forName("android.app.ActivityThread")
+            val thread = at.getDeclaredMethod("systemMain").invoke(null)
+            val systemContext = at.getDeclaredMethod("getSystemContext").invoke(thread) as Context
             audioManager = systemContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             packageManager = systemContext.packageManager
-
-            // Pre-cache reflection methods once
-            getPlayerProxyMethod = runCatching {
-                AudioPlaybackConfiguration::class.java.getDeclaredMethod("getPlayerProxy").apply {
-                    isAccessible = true
-                }
-            }.getOrNull()
-
-            isActiveMethod = runCatching {
-                AudioPlaybackConfiguration::class.java.getDeclaredMethod("isActive").apply {
-                    isAccessible = true
-                }
-            }.getOrNull()
-
-            getPlayerStateMethod = runCatching {
-                AudioPlaybackConfiguration::class.java.getMethod("getPlayerState").apply {
-                    isAccessible = true
-                }
-            }.getOrNull() ?: runCatching {
-                AudioPlaybackConfiguration::class.java.getDeclaredMethod("getPlayerState").apply {
-                    isAccessible = true
-                }
-            }.getOrNull()
-
-            getClientUidMethod = runCatching {
-                AudioPlaybackConfiguration::class.java.getMethod("getClientUid").apply { isAccessible = true }
-            }.getOrNull() ?: runCatching {
-                AudioPlaybackConfiguration::class.java.getDeclaredMethod("getClientUid").apply { isAccessible = true }
-            }.getOrNull()
-
-            clientUidField = runCatching {
-                AudioPlaybackConfiguration::class.java.getDeclaredField("mClientUid").apply { isAccessible = true }
-            }.getOrNull()
+            val cls = AudioPlaybackConfiguration::class.java
+            getPlayerProxyMethod = cls.findMethod("getPlayerProxy")
+            isActiveMethod = cls.findMethod("isActive")
+            getPlayerStateMethod = cls.findMethod("getPlayerState")
+            getClientUidMethod = cls.findMethod("getClientUid")
+            clientUidField = runCatching { cls.getDeclaredField("mClientUid").apply { isAccessible = true } }.getOrNull()
         } catch (_: Exception) {}
     }
 
+    // Public method first, then declared: mirrors the OEM variance these hidden APIs ship with.
+    private fun Class<*>.findMethod(name: String): Method? =
+        runCatching { getMethod(name).apply { isAccessible = true } }.getOrNull()
+            ?: runCatching { getDeclaredMethod(name).apply { isAccessible = true } }.getOrNull()
+
     private fun getUidForConfig(config: AudioPlaybackConfiguration): Int {
-        try {
-            val uid = getClientUidMethod?.invoke(config) as? Int
-            if (uid != null && uid > 0) return uid
-        } catch (_: Throwable) {}
-
-        try {
-            val uid = clientUidField?.getInt(config)
-            if (uid != null && uid > 0) return uid
-        } catch (_: Throwable) {}
-
+        try { (getClientUidMethod?.invoke(config) as? Int)?.takeIf { it > 0 }?.let { return it } } catch (_: Throwable) {}
+        try { clientUidField?.getInt(config)?.takeIf { it > 0 }?.let { return it } } catch (_: Throwable) {}
         return -1
     }
 
     private fun getPackageNameForUid(uid: Int): String? {
-        if (uid <= 1000) return null // Kernel & System UIDs
+        if (uid <= 1000) return null
         uidPackageCache[uid]?.let { return it }
         val pm = packageManager ?: return null
         return try {
-            val pkgs = pm.getPackagesForUid(uid)
-            val pkg = pkgs?.firstOrNull { it !in SYSTEM_PACKAGES && !it.startsWith("com.android.keyguard") }
-            if (pkg != null) {
-                uidPackageCache[uid] = pkg
+            pm.getPackagesForUid(uid)?.firstOrNull { it !in SYSTEM_PACKAGES && !it.startsWith("com.android.keyguard") }
+                ?.also { uidPackageCache[uid] = it }
+        } catch (_: Throwable) { null }
+    }
+
+    private fun setGain(proxy: Any, gain: Float) {
+        val m = setVolumeMethod ?: try {
+            proxy.javaClass.getDeclaredMethod("setVolume", Float::class.java).apply { isAccessible = true }
+                .also { setVolumeMethod = it }
+        } catch (_: Throwable) { return }
+        try { m.invoke(proxy, gain) } catch (_: Exception) {}
+    }
+
+    /** [gainFor] returns the gain to apply for a config, or null to skip it. Stream check happens before any proxy IPC. */
+    private inline fun forEachGain(gainFor: (AudioPlaybackConfiguration) -> Float?) {
+        val am = audioManager ?: return
+        val proxyMethod = getPlayerProxyMethod ?: return
+        try {
+            for (config in am.activePlaybackConfigurations) {
+                val gain = gainFor(config) ?: continue
+                val proxy = proxyMethod.invoke(config) ?: continue
+                setGain(proxy, gain)
             }
-            pkg
-        } catch (_: Throwable) {
-            null
-        }
+        } catch (_: Exception) {}
     }
 
     override fun applySessionGain(streamType: Int, gain: Float) {
-        val am = audioManager ?: return
-        try {
-            val configs = am.activePlaybackConfigurations
-            if (configs.isEmpty()) return
-            val proxyMethod = getPlayerProxyMethod ?: return
-
-            for (config in configs) {
-                val playerProxy = proxyMethod.invoke(config) ?: continue
-                val attrs = config.audioAttributes
-                if (attrs != null && (streamType == AudioManager.STREAM_MUSIC)) {
-                    val uid = getUidForConfig(config)
-                    val pkg = if (uid > 0) getPackageNameForUid(uid) else null
-                    // If this app has a specific per-app gain, combine or respect app gain
-                    val finalGain = if (pkg != null && appGainMap.containsKey(pkg)) {
-                        (appGainMap[pkg] ?: 1.0f) * gain
-                    } else {
-                        gain
-                    }
-
-                    var setVol = setVolumeMethod
-                    if (setVol == null) {
-                        setVol = playerProxy.javaClass.getDeclaredMethod("setVolume", Float::class.java).apply {
-                            isAccessible = true
-                        }
-                        setVolumeMethod = setVol
-                    }
-                    try {
-                        setVol?.invoke(playerProxy, finalGain)
-                    } catch (_: Exception) {}
-                }
+        forEachGain { config ->
+            if (streamType != AudioManager.STREAM_MUSIC) return@forEachGain null
+            val attrs = config.audioAttributes ?: return@forEachGain null
+            if (appGainMap.isEmpty()) gain else {
+                val pkg = getPackageNameForUid(getUidForConfig(config)) ?: return@forEachGain gain
+                (appGainMap[pkg] ?: 1.0f) * gain
             }
-        } catch (_: Exception) {}
+        }
     }
 
     override fun applyAppGain(packageName: String, gain: Float) {
-        val clampedGain = gain.coerceIn(0f, 1f)
-        appGainMap[packageName] = clampedGain
-
-        val am = audioManager ?: return
-        try {
-            val configs = am.activePlaybackConfigurations
-            if (configs.isEmpty()) return
-            val proxyMethod = getPlayerProxyMethod ?: return
-
-            for (config in configs) {
-                val uid = getUidForConfig(config)
-                if (uid <= 0) continue
-                val pkg = getPackageNameForUid(uid) ?: continue
-                if (pkg == packageName) {
-                    val playerProxy = proxyMethod.invoke(config) ?: continue
-                    var setVol = setVolumeMethod
-                    if (setVol == null) {
-                        setVol = playerProxy.javaClass.getDeclaredMethod("setVolume", Float::class.java).apply {
-                            isAccessible = true
-                        }
-                        setVolumeMethod = setVol
-                    }
-                    try {
-                        setVol?.invoke(playerProxy, clampedGain)
-                    } catch (_: Exception) {}
-                }
-            }
-        } catch (_: Exception) {}
+        val clamped = gain.coerceIn(0f, 1f)
+        appGainMap[packageName] = clamped
+        forEachGain { config ->
+            val uid = getUidForConfig(config)
+            if (uid <= 0) return@forEachGain null
+            if (getPackageNameForUid(uid) == packageName) clamped else null
+        }
     }
 
     override fun getActiveAppPackages(): List<String> {
         val am = audioManager ?: return emptyList()
         val result = mutableSetOf<String>()
         try {
-            val configs = am.activePlaybackConfigurations
-            if (configs.isEmpty()) return emptyList()
-            for (config in configs) {
-                // A player is actively playing if playerState is PLAYER_STATE_STARTED (2).
-                // When volume is reduced to 0 in FineVolume, playerState is STILL 2 (started),
-                // so the app remains visible while actively playing at volume 0.
-                // When the app is closed/stopped, playerState is no longer 2, or the config is removed.
-                val playerState = runCatching {
-                    getPlayerStateMethod?.invoke(config) as? Int
-                }.getOrNull()
-
-                val isPlaying = if (playerState != null) {
-                    playerState == 2 // 2 = PLAYER_STATE_STARTED
-                } else {
-                    val active = isActiveMethod?.invoke(config) as? Boolean ?: true
-                    active || (getUidForConfig(config).let { uid ->
-                        val pkg = if (uid > 0) getPackageNameForUid(uid) else null
-                        pkg != null && appGainMap.containsKey(pkg)
-                    })
+            for (config in am.activePlaybackConfigurations) {
+                val uid = getUidForConfig(config)
+                if (uid <= 0) continue
+                val pkg = getPackageNameForUid(uid) ?: continue
+                // Player state 2 = STARTED stays true even at gain 0; fall back to isActive/per-app gain.
+                val playerState = runCatching { getPlayerStateMethod?.invoke(config) as? Int }.getOrNull()
+                val isPlaying = if (playerState != null) playerState == 2 else {
+                    (isActiveMethod?.invoke(config) as? Boolean ?: true) || appGainMap.containsKey(pkg)
                 }
-
-                if (isPlaying) {
-                    val uid = getUidForConfig(config)
-                    if (uid > 0) {
-                        val pkg = getPackageNameForUid(uid)
-                        if (pkg != null && pkg !in SYSTEM_PACKAGES) {
-                            result.add(pkg)
-                        }
-                    }
-                }
+                if (isPlaying && pkg !in SYSTEM_PACKAGES) result.add(pkg)
             }
         } catch (_: Exception) {}
         return result.toList()
     }
 
-    override fun getAppGain(packageName: String): Float {
-        return appGainMap[packageName] ?: 1.0f
-    }
+    override fun getAppGain(packageName: String): Float = appGainMap[packageName] ?: 1.0f
 
     override fun getActiveSessionCount(streamType: Int): Int {
         val am = audioManager ?: return 0
         var count = 0
         try {
-            val configs = am.activePlaybackConfigurations
-            if (configs.isEmpty()) return 0
-            val activeMethod = isActiveMethod
-            for (config in configs) {
-                val isActive = activeMethod?.invoke(config) as? Boolean ?: false
-                if (isActive) {
-                    count++
-                }
+            for (config in am.activePlaybackConfigurations) {
+                if (isActiveMethod?.invoke(config) as? Boolean == true) count++
             }
         } catch (_: Exception) {}
         return count
@@ -238,10 +145,6 @@ class FineVolumeUserService : IFineVolumeService.Stub() {
 
     companion object {
         private const val TAG = "FineVolumeUserService"
-        private val SYSTEM_PACKAGES = setOf(
-            "android",
-            "com.android.systemui",
-            "dev.finevolume.app"
-        )
+        private val SYSTEM_PACKAGES = setOf("android", "com.android.systemui", "dev.finevolume.app")
     }
 }
