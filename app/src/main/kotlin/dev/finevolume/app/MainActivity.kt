@@ -614,12 +614,15 @@ private fun requestBatteryUnrestricted(context: android.content.Context) {
 
 /** 1 = autostart allowed, 0 = blocked, -1 = unknown (non-MIUI device or hidden API unavailable). */
 private fun autostartState(context: android.content.Context): Int {
+    // MIUI records the autostart toggle in AppOps op 10008. The int checkOpNoThrow overload is
+    // hidden API, hence reflection; the String overload is unavailable/blocked on current builds.
+    // Verified on-device: 246 (toggle on) -> MODE_ALLOWED, 56 (toggle off) -> MODE_IGNORED.
     return try {
         val appOps = context.getSystemService(android.content.Context.APP_OPS_SERVICE) as android.app.AppOpsManager
         val m = android.app.AppOpsManager::class.java.getMethod(
-            "checkOpNoThrow", String::class.java, Int::class.java, String::class.java
+            "checkOpNoThrow", Int::class.java, Int::class.java, String::class.java
         )
-        when (m.invoke(appOps, "auto_start", context.applicationInfo.uid, context.packageName) as Int) {
+        when (m.invoke(appOps, 10008, context.applicationInfo.uid, context.packageName) as Int) {
             android.app.AppOpsManager.MODE_ALLOWED -> 1
             android.app.AppOpsManager.MODE_IGNORED -> 0
             else -> -1
