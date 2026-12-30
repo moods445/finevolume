@@ -30,7 +30,7 @@ class SettingsRepository @Inject constructor(
     // Single upstream collection shared by UI and hot-path readers; cachedSettings stays sync.
     val settings: StateFlow<AppSettings> = dataStore.data.map { prefs ->
         AppSettings(
-            mediaResolution = prefs[MEDIA_RES] ?: 120,
+            mediaResolution = prefs[MEDIA_RES] ?: 45,
             mediaIncrement = prefs[MEDIA_INC] ?: 1,
             longPressRepeatIntervalMs = prefs[LONG_PRESS_INTERVAL] ?: 60,
             hapticLevel = prefs[HAPTIC_LVL] ?: 1,

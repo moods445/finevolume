@@ -22,7 +22,10 @@ import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,12 +58,23 @@ class MainActivity : ComponentActivity() {
                     val capabilities by viewModel.activeBackendCapabilities.collectAsState()
                     val shizukuConnected by viewModel.isShizukuConnected.collectAsState()
                     val shizukuPermission by viewModel.hasShizukuPermission.collectAsState()
+                    var accessibilityEnabled by remember { mutableStateOf(isAccessibilityEnabled(this@MainActivity)) }
+                    DisposableEffect(this@MainActivity) {
+                        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                                accessibilityEnabled = isAccessibilityEnabled(this@MainActivity)
+                            }
+                        }
+                        lifecycle.addObserver(observer)
+                        onDispose { lifecycle.removeObserver(observer) }
+                    }
 
                     MainScreen(
                         settings = settings,
                         capabilities = capabilities,
                         shizukuConnected = shizukuConnected,
                         shizukuPermission = shizukuPermission,
+                        accessibilityEnabled = accessibilityEnabled,
                         onToggleEnabled = viewModel::updateIsEnabled,
                         onOpenAccessibilitySettings = {
                             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -84,6 +98,7 @@ fun MainScreen(
     capabilities: VolumeCapabilities,
     shizukuConnected: Boolean,
     shizukuPermission: Boolean,
+    accessibilityEnabled: Boolean,
     onToggleEnabled: (Boolean) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onRequestShizuku: () -> Unit,
@@ -110,6 +125,10 @@ fun MainScreen(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            if (!accessibilityEnabled) {
+                AccessibilityWarningCard(onOpenAccessibilitySettings)
+            }
+
             AppToggleCard(
                 isEnabled = settings.isEnabled,
                 onToggle = onToggleEnabled
@@ -469,6 +488,60 @@ fun BankingCompatibilityCard() {
                         modifier = Modifier.size(22.dp)
                     )
                 }
+            }
+        }
+    }
+}
+
+/** Accessibility permission is REQUIRED: only an accessibility service can intercept hardware
+ *  volume keys before the OEM panel, and the overlay window is tied to that service. */
+private fun isAccessibilityEnabled(context: android.content.Context): Boolean {
+    val am = context.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE)
+        as? android.view.accessibility.AccessibilityManager ?: return false
+    val expected = dev.finevolume.app.service.AccessibilityVolumeService::class.java.name
+    return am.getEnabledAccessibilityServiceList(android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK).any {
+        it.resolveInfo.serviceInfo.packageName == context.packageName &&
+            it.resolveInfo.serviceInfo.name == expected
+    }
+}
+
+@Composable
+fun AccessibilityWarningCard(onOpenAccessibilitySettings: () -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+        shape = RoundedCornerShape(24.dp)
+    ) {
+        Column(modifier = Modifier.padding(20.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Default.Warning,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.size(24.dp)
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Text(
+                    "Accessibility service is OFF",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onErrorContainer
+                )
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                "FineVolume needs the accessibility permission to intercept volume keys. " +
+                    "Without it, volume keys use the system default panel and FineVolume does nothing.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            Button(
+                onClick = onOpenAccessibilitySettings,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+            ) {
+                Text("Enable Accessibility Service")
             }
         }
     }

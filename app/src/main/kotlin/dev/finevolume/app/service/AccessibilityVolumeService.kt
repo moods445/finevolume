@@ -39,6 +39,11 @@ class AccessibilityVolumeService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        // Keep the process alive in the background (notably while heavy media apps are foreground);
+        // without it the system may kill us and volume keys fall back to the OEM panel until restart.
+        try {
+            startForegroundService(Intent(this, VolumeControlForegroundService::class.java))
+        } catch (_: Exception) {}
         try {
             volumeOverlayController.attachContext(this)
             scope.launch {
