@@ -1137,13 +1137,6 @@ fun PixelHorizontalSlider(
 
     val percent = (animatedValue * 100f).roundToInt().coerceIn(0, 100)
 
-    val stepBy: (Int) -> Unit = { delta ->
-        val s = (fractionToStep(value, res) + delta).coerceIn(0, res)
-        onValueChange(s.toFloat() / res)
-        haptics.maybe(hapticLevel)
-        onInteraction()
-    }
-
 
 
     val trackHeight = 56.dp
@@ -1263,23 +1256,6 @@ fun PixelHorizontalSlider(
                 .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(36.dp)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) { stepBy(-1) }
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Remove,
-                    contentDescription = "Decrease volume",
-                    tint = if (animatedValue > 0.25f) colors.onActiveColor else colors.onInactiveColor,
-                    modifier = Modifier.size(22.dp)
-                )
-            }
-            Spacer(modifier = Modifier.width(2.dp))
 
             if (leadingAppIcon != null) {
                 Image(
@@ -1313,23 +1289,6 @@ fun PixelHorizontalSlider(
 
             Spacer(modifier = Modifier.width(6.dp))
 
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(36.dp)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) { stepBy(1) }
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Add,
-                    contentDescription = "Increase volume",
-                    tint = if (animatedValue > 0.68f) colors.onActiveColor else colors.onInactiveColor,
-                    modifier = Modifier.size(22.dp)
-                )
-            }
-            Spacer(modifier = Modifier.width(2.dp))
 
             Box(
                 contentAlignment = Alignment.Center,
@@ -1391,13 +1350,6 @@ fun PixelVerticalSlider(
 
     val percent = (animatedVolume * 100f).roundToInt().coerceIn(0, 100)
 
-    val stepBy: (Int) -> Unit = { delta ->
-        val s = (fractionToStep(value, res) + delta).coerceIn(0, res)
-        onVolumeChange(s.toFloat() / res)
-        haptics.maybe(hapticLevel)
-        onInteraction()
-    }
-
 
     val dividerThickness = 5.5.dp
     val dividerWidth = 58.dp
@@ -1406,9 +1358,8 @@ fun PixelVerticalSlider(
     val dividerThicknessPx = with(density) { dividerThickness.toPx() }
     val gapPx = with(density) { gap.toPx() }
 
-    Column(modifier = modifier) {
-        Box(
-            modifier = Modifier.weight(1f).fillMaxWidth()
+    Box(
+            modifier = modifier
             .onGloballyPositioned { coordinates ->
                 trackHeightPx = coordinates.size.height.toFloat()
             }
@@ -1527,27 +1478,6 @@ fun PixelVerticalSlider(
                 fontWeight = FontWeight.Bold,
                 color = textTint
             )
-        }
-    }
-        Row(
-            modifier = Modifier.fillMaxWidth().height(34.dp).padding(top = 2.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier.size(22.dp)
-                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { stepBy(-1) }
-            ) {
-                Icon(Icons.Rounded.Remove, contentDescription = "Decrease volume", tint = colors.onInactiveColor, modifier = Modifier.size(16.dp))
-            }
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier.size(22.dp)
-                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { stepBy(1) }
-            ) {
-                Icon(Icons.Rounded.Add, contentDescription = "Increase volume", tint = colors.onInactiveColor, modifier = Modifier.size(16.dp))
-            }
         }
     }
 }

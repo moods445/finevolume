@@ -18,6 +18,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
@@ -59,14 +61,30 @@ class MainActivity : ComponentActivity() {
                     val shizukuConnected by viewModel.isShizukuConnected.collectAsState()
                     val shizukuPermission by viewModel.hasShizukuPermission.collectAsState()
                     var accessibilityEnabled by remember { mutableStateOf(isAccessibilityEnabled(this@MainActivity)) }
+                    var batteryUnrestricted by remember { mutableStateOf(isBatteryUnrestricted(this@MainActivity)) }
+                    var autostartState by remember { mutableStateOf(autostartState(this@MainActivity)) }
                     DisposableEffect(this@MainActivity) {
                         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
                             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                                 accessibilityEnabled = isAccessibilityEnabled(this@MainActivity)
+                                batteryUnrestricted = isBatteryUnrestricted(this@MainActivity)
+                                autostartState = autostartState(this@MainActivity)
                             }
                         }
                         lifecycle.addObserver(observer)
                         onDispose { lifecycle.removeObserver(observer) }
+                    }
+                    // No polling: react instantly if the service is toggled externally while resumed.
+                    DisposableEffect(this@MainActivity) {
+                        val observer = object : android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
+                            override fun onChange(selfChange: Boolean, uri: android.net.Uri?) {
+                                accessibilityEnabled = isAccessibilityEnabled(this@MainActivity)
+                            }
+                        }
+                        listOf("enabled_accessibility_services", "accessibility_enabled").forEach { key ->
+                            try { contentResolver.registerContentObserver(Settings.Secure.getUriFor(key), false, observer) } catch (_: Exception) {}
+                        }
+                        onDispose { try { contentResolver.unregisterContentObserver(observer) } catch (_: Exception) {} }
                     }
 
                     MainScreen(
@@ -75,6 +93,10 @@ class MainActivity : ComponentActivity() {
                         shizukuConnected = shizukuConnected,
                         shizukuPermission = shizukuPermission,
                         accessibilityEnabled = accessibilityEnabled,
+                        batteryUnrestricted = batteryUnrestricted,
+                        autostartState = autostartState,
+                        onAllowBatteryUnrestricted = { requestBatteryUnrestricted(this@MainActivity) },
+                        onOpenAutostartSettings = { openAutostartSettings(this@MainActivity) },
                         onToggleEnabled = viewModel::updateIsEnabled,
                         onOpenAccessibilitySettings = {
                             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -99,6 +121,10 @@ fun MainScreen(
     shizukuConnected: Boolean,
     shizukuPermission: Boolean,
     accessibilityEnabled: Boolean,
+    batteryUnrestricted: Boolean,
+    autostartState: Int,
+    onAllowBatteryUnrestricted: () -> Unit,
+    onOpenAutostartSettings: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onRequestShizuku: () -> Unit,
@@ -144,6 +170,13 @@ fun MainScreen(
                 onRequestShizuku = onRequestShizuku
             )
 
+            BackgroundProtectionCard(
+                batteryUnrestricted = batteryUnrestricted,
+                autostartState = autostartState,
+                onAllowBatteryUnrestricted = onAllowBatteryUnrestricted,
+                onOpenAutostartSettings = onOpenAutostartSettings
+            )
+
             ConfigurationCard(
                 title = "Volume Resolution",
                 value = settings.mediaResolution.toFloat(),
@@ -170,7 +203,8 @@ fun MainScreen(
                 description = "Interval between volume steps while holding a button (ms). Lower = faster.",
                 onValueChange = onLongPressIntervalChange,
                 // Invert display: show it as "speed" — lower ms = faster, higher ms = slower
-                displayTransform = { ms -> ms.toInt().toString() + " ms" }
+                displayTransform = { ms -> ms.toInt().toString() + " ms" },
+                step = 5f
             )
 
             HapticFeedbackCard(
@@ -270,10 +304,15 @@ fun ConfigurationCard(
     effectiveValue: Int?,
     description: String,
     onValueChange: (Float) -> Unit,
-    displayTransform: ((Float) -> String)? = null
+    displayTransform: ((Float) -> String)? = null,
+    step: Float = 1f
 ) {
     var sliderValue by androidx.compose.runtime.remember(value) {
         androidx.compose.runtime.mutableFloatStateOf(value)
+    }
+    val stepBy: (Int) -> Unit = { dir ->
+        sliderValue = (sliderValue + dir * step).coerceIn(range.start, range.endInclusive)
+        onValueChange(sliderValue)
     }
 
     Card(
@@ -303,13 +342,22 @@ fun ConfigurationCard(
             Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
             Spacer(modifier = Modifier.height(16.dp))
-            Slider(
-                value = sliderValue,
-                onValueChange = { sliderValue = it },
-                onValueChangeFinished = { onValueChange(sliderValue) },
-                valueRange = range,
-                steps = 0
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { stepBy(-1) }) {
+                    Icon(Icons.Rounded.Remove, contentDescription = "Decrease")
+                }
+                Slider(
+                    modifier = Modifier.weight(1f),
+                    value = sliderValue,
+                    onValueChange = { sliderValue = it },
+                    onValueChangeFinished = { onValueChange(sliderValue) },
+                    valueRange = range,
+                    steps = 0
+                )
+                IconButton(onClick = { stepBy(1) }) {
+                    Icon(Icons.Rounded.Add, contentDescription = "Increase")
+                }
+            }
 
             AnimatedVisibility(visible = effectiveValue != null && effectiveValue < sliderValue.toInt()) {
                 Box(
@@ -542,6 +590,116 @@ fun AccessibilityWarningCard(onOpenAccessibilitySettings: () -> Unit) {
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
             ) {
                 Text("Enable Accessibility Service")
+            }
+        }
+    }
+}
+
+private fun isBatteryUnrestricted(context: android.content.Context): Boolean {
+    val pm = context.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
+        ?: return false
+    return pm.isIgnoringBatteryOptimizations(context.packageName)
+}
+
+private fun requestBatteryUnrestricted(context: android.content.Context) {
+    val dialog = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+        data = Uri.parse("package:${context.packageName}")
+    }
+    try {
+        context.startActivity(dialog)
+    } catch (_: Exception) {
+        try { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) } catch (_: Exception) {}
+    }
+}
+
+/** 1 = autostart allowed, 0 = blocked, -1 = unknown (non-MIUI device or hidden API unavailable). */
+private fun autostartState(context: android.content.Context): Int {
+    return try {
+        val appOps = context.getSystemService(android.content.Context.APP_OPS_SERVICE) as android.app.AppOpsManager
+        val m = android.app.AppOpsManager::class.java.getMethod(
+            "checkOpNoThrow", String::class.java, Int::class.java, String::class.java
+        )
+        when (m.invoke(appOps, "auto_start", context.applicationInfo.uid, context.packageName) as Int) {
+            android.app.AppOpsManager.MODE_ALLOWED -> 1
+            android.app.AppOpsManager.MODE_IGNORED -> 0
+            else -> -1
+        }
+    } catch (_: Exception) {
+        -1
+    }
+}
+
+private fun openAutostartSettings(context: android.content.Context) {
+    val candidates = listOf(
+        Intent().setComponent(
+            android.content.ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")
+        ),
+        Intent("miui.intent.action.OP_AUTO_START"),
+        Intent().setComponent(
+            android.content.ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartActivity")
+        ),
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+    )
+    for (intent in candidates) {
+        if (context.packageManager.resolveActivity(intent, 0) != null) {
+            try { context.startActivity(intent); return } catch (_: Exception) {}
+        }
+    }
+    try {
+        context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
+    } catch (_: Exception) {}
+}
+
+@Composable
+fun BackgroundProtectionCard(
+    batteryUnrestricted: Boolean,
+    autostartState: Int,
+    onAllowBatteryUnrestricted: () -> Unit,
+    onOpenAutostartSettings: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+        shape = RoundedCornerShape(24.dp)
+    ) {
+        Column(modifier = Modifier.padding(20.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Security, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Background Protection", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Battery Optimization", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (batteryUnrestricted) "Unrestricted" else "Restricted \u2014 may be killed in background",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (batteryUnrestricted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                    )
+                }
+                if (!batteryUnrestricted) {
+                    Button(onClick = onAllowBatteryUnrestricted, shape = RoundedCornerShape(12.dp)) { Text("Allow Unrestricted") }
+                } else {
+                    Icon(Icons.Default.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                }
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Autostart", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        when (autostartState) {
+                            1 -> "Enabled"
+                            0 -> "Disabled"
+                            else -> "Unknown \u2014 open settings to check"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (autostartState == 1) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                    )
+                }
+                Button(onClick = onOpenAutostartSettings, shape = RoundedCornerShape(12.dp)) { Text("Open Autostart") }
             }
         }
     }
