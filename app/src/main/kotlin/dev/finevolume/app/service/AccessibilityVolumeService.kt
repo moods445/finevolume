@@ -16,6 +16,7 @@ import dev.finevolume.app.ui.overlay.VolumeOverlayController
 import javax.inject.Inject
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -46,6 +47,12 @@ class AccessibilityVolumeService : AccessibilityService() {
         } catch (_: Exception) {}
         try {
             volumeOverlayController.attachContext(this)
+            // Warm the backend proxy now (first Shizuku IPC includes binder connect + reflection
+            // setup and can take 1-2s under CPU pressure from a launching app if deferred to the
+            // first key press).
+            scope.launch(Dispatchers.IO) {
+                try { volumeController.getState(AudioStream.MUSIC) } catch (_: Exception) {}
+            }
             scope.launch {
                 for (newVolume in dragChannel) {
                     try { volumeController.setAbsolute(AudioStream.MUSIC, newVolume) } catch (_: Exception) {}
@@ -107,6 +114,18 @@ class AccessibilityVolumeService : AccessibilityService() {
 
     private suspend fun step(up: Boolean, steps: Int, hapticLevel: Int) {
         try {
+            // Optimistic panel: show the estimated position before the backend round-trip so a slow
+            // first IPC (cold Shizuku proxy, CPU saturated by a launching app) cannot delay the panel.
+            // VolumeController re-shows the authoritative position when its step completes.
+            try {
+                val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                val res = settingsRepository.cachedSettings.mediaResolution.coerceAtLeast(1)
+                val idx = am?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0
+                val maxIdx = am?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 1
+                val cur = (idx.toFloat() / maxIdx * res).roundToInt()
+                val est = (cur + if (up) steps else -steps).coerceIn(0, res).toFloat() / res
+                volumeOverlayController.show(est)
+            } catch (_: Exception) {}
             if (up) volumeController.stepUp(AudioStream.MUSIC, steps) else volumeController.stepDown(AudioStream.MUSIC, steps)
             hapticFeedbackManager.vibrate(hapticLevel)
         } catch (_: Exception) {}
